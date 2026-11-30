@@ -4,21 +4,25 @@
 //                        Return = whole display under the cursor, Esc = cancel
 //   screenrec -d         whole main display, no picker
 //   screenrec -m         also record the microphone (its own audio track)
+//   screenrec -A         an area records every app's sound (default: only the app under the area)
 //   screenrec -s 1080    output short side in pixels (default 540, never upscales)
 //   screenrec -b 1500    video bitrate in kbps (default 600)
 //   screenrec -f 60      frame rate (default 30)
 //   screenrec -o x.mp4   output file (default ~/Movies/screenrec_<date>.mp4)
 //
+// Sound: a window records its app's sound; an area records the app whose window is under its
+// middle; the whole screen records everything. macOS separates sound by app, not by window.
 // Stop with Ctrl-C. Recording also stops if the window being recorded closes.
 // Build: swiftc -O -swift-version 5 -o ~/.local/bin/screenrec screenrec.swift
 import AppKit
+import CoreAudio
 import AVFoundation
 import ScreenCaptureKit
 
 // MARK: - Options
 
 var fps = 30, useMic = false, wholeDisplay = false
-var shortSide = 540, kbps = 600
+var shortSide = 540, kbps = 600, allAudio = false
 var outURL: URL = {
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HH.mm.ss"
     return FileManager.default.homeDirectoryForCurrentUser
@@ -30,6 +34,7 @@ while !args.isEmpty {
     let a = args.removeFirst()
     switch a {
     case "-m": useMic = true
+    case "-A": allAudio = true
     case "-d": wholeDisplay = true
     case "-f": fps = Int(args.isEmpty ? "" : args.removeFirst()) ?? 30
     case "-s": shortSide = Int(args.isEmpty ? "" : args.removeFirst()) ?? 540
@@ -37,10 +42,11 @@ while !args.isEmpty {
     case "-o": outURL = URL(fileURLWithPath: (args.isEmpty ? "" : args.removeFirst() as NSString).expandingTildeInPath)
     default:
         print("""
-        screenrec [-d] [-m] [-s short_side] [-b kbps] [-f fps] [-o file.mp4]
+        screenrec [-d] [-m] [-A] [-s short_side] [-b kbps] [-f fps] [-o file.mp4]
           (no flags)  pick: click a window, drag an area, Return = whole display, Esc = cancel
           -d          whole main display, no picker
           -m          also record the microphone (own audio track)
+          -A          an area records every app's sound (default: the app under the area)
           -s 1080     output short side in pixels (default 540, never upscales)
           -b 1500     video bitrate in kbps (default 600)
         Ctrl-C stops.
@@ -51,7 +57,7 @@ while !args.isEmpty {
 
 enum Target {
     case window(SCWindow)
-    case region(SCDisplay, CGRect)   // rect in the display's own points, top-left origin
+    case region(SCDisplay, CGRect, SCRunningApplication?)   // rect in the display's points, top-left origin; app = sound source
     case display(SCDisplay)
 }
 
@@ -99,7 +105,9 @@ final class PickerView: NSView {
         let r = CGRect(x: min(s.x, p.x), y: min(s.y, p.y), width: abs(p.x - s.x), height: abs(p.y - s.y))
         if r.width > 8 && r.height > 8, let d = display(at: CGPoint(x: r.midX, y: r.midY)) {
             let clipped = r.intersection(d.frame)
-            onPick(.region(d, clipped.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)))
+            // Sound comes from the app whose window is frontmost under the middle of the area
+            let app = allAudio ? nil : windows.first(where: { $0.1.contains(CGPoint(x: r.midX, y: r.midY)) })?.0.owningApplication
+            onPick(.region(d, clipped.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY), app))
         } else if let w = windows.first(where: { $0.1.contains(p) })?.0 {
             onPick(.window(w))
         } else if let d = display(at: p) {
@@ -178,12 +186,51 @@ func pick(_ content: SCShareableContent, done: @escaping (Target?) -> Void) {
     if let main = overlayWindows.first { main.makeKey(); main.makeFirstResponder(main.contentView) }
 }
 
+// MARK: - Who is playing sound
+
+let pipBundle = "com.apple.PIPAgent"
+
+/// Apps currently sending out sound, as ScreenCaptureKit apps. Uses Core Audio's process list
+/// (macOS 14.2+). Helper processes are mapped to their app: Chrome-style helpers by bundle-ID
+/// prefix, WebKit's media process to Safari.
+func appsPlayingSound(_ content: SCShareableContent) -> [SCRunningApplication] {
+    func get<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ initial: T) -> T {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var v = initial; var size = UInt32(MemoryLayout<T>.size)
+        _ = withUnsafeMutablePointer(to: &v) { AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, $0) }
+        return v
+    }
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                          mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    let sys = AudioObjectID(kAudioObjectSystemObject)
+    guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+
+    var found: [SCRunningApplication] = []
+    for id in ids where get(id, kAudioProcessPropertyIsRunningOutput, UInt32(0)) != 0 {
+        let pid: pid_t = get(id, kAudioProcessPropertyPID, pid_t(0))
+        guard pid != getpid() else { continue }
+        let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        let app = content.applications.first { $0.processID == pid }
+            ?? content.applications.first { !$0.bundleIdentifier.isEmpty && bundle.hasPrefix($0.bundleIdentifier + ".") }
+            ?? (bundle.hasPrefix("com.apple.WebKit") ? content.applications.first { $0.bundleIdentifier == "com.apple.Safari" } : nil)
+        if let app, app.bundleIdentifier != pipBundle, !found.contains(where: { $0.processID == app.processID }) {
+            found.append(app)
+        }
+    }
+    return found
+}
+
 // MARK: - Recording
 
 // ScreenCaptureKit delivers frames and audio; AVAssetWriter encodes them at the size and
 // bitrate we choose (SCRecordingOutput can't set a bitrate). All callbacks run on `q`.
 final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput {
     var stream: SCStream?
+    var audioStream: SCStream?          // area mode: only the chosen app's sound
     var writer: AVAssetWriter?
     var vIn: AVAssetWriterInput?, sysIn: AVAssetWriterInput?, micIn: AVAssetWriterInput?
     var sessionStarted = false
@@ -197,18 +244,44 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput {
         let filter: SCContentFilter
         let size: CGSize
         let what: String
+        var soundApps: (SCDisplay, [SCRunningApplication])?   // set: a separate audio-only stream
+        var soundName = "all"
+        var pip = false
         switch target {
         case .window(let w):
             filter = SCContentFilter(desktopIndependentWindow: w); size = w.frame.size
             what = "window '\(w.title ?? "")' (\(w.owningApplication?.applicationName ?? "?"))"
+            soundName = w.owningApplication?.applicationName ?? "this window's app"
+            pip = w.owningApplication?.bundleIdentifier == pipBundle
         case .display(let d):
             filter = SCContentFilter(display: d, excludingWindows: []); size = d.frame.size
             what = "whole display"
-        case .region(let d, let r):
+        case .region(let d, let r, let app):
             filter = SCContentFilter(display: d, excludingWindows: []); size = r.size
+            if let app {
+                if app.bundleIdentifier == pipBundle { pip = true }
+                else { soundApps = (d, [app]); soundName = app.applicationName }
+            }
             cfg.sourceRect = r
             what = "area \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height))"
         }
+        // A PiP window belongs to PIPAgent, which makes no sound: record whichever apps are playing
+        if pip {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            let d: SCDisplay? = {
+                if case .region(let d, _, _) = target { return d }
+                if case .window(let w) = target { return content.displays.first { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) } ?? content.displays.first }
+                return nil
+            }()
+            let playing = allAudio ? [] : appsPlayingSound(content)
+            if let d {
+                soundApps = (d, playing)                  // empty list = every app
+                soundName = playing.isEmpty ? "all" : playing.map(\.applicationName).joined(separator: ", ")
+            }
+            print(playing.isEmpty ? "picture-in-picture: nothing playing yet, recording every app's sound"
+                                  : "picture-in-picture: recording sound from \(soundName)")
+        }
+
         // Output size: short side = shortSide (never upscale), same shape as the source, even numbers
         let scale = CGFloat(filter.pointPixelScale)
         let srcW = size.width * scale, srcH = size.height * scale
@@ -220,7 +293,7 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.showsCursor = true
         cfg.queueDepth = 6
-        cfg.capturesAudio = true                           // system audio, no loopback driver needed
+        cfg.capturesAudio = soundApps == nil               // system audio, no loopback driver needed
         cfg.excludesCurrentProcessAudio = true
         cfg.sampleRate = 48000; cfg.channelCount = 2
         cfg.captureMicrophone = useMic
@@ -256,10 +329,24 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput {
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
         try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
         if useMic { try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: q) }
+        if let (d, apps) = soundApps {
+            // Audio-only stream filtered to these apps (none = every app); its tiny video is never read
+            let acfg = SCStreamConfiguration()
+            acfg.width = 2; acfg.height = 2
+            acfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            acfg.capturesAudio = true; acfg.excludesCurrentProcessAudio = true
+            acfg.sampleRate = 48000; acfg.channelCount = 2
+            let af = apps.isEmpty ? SCContentFilter(display: d, excludingApplications: [], exceptingWindows: [])
+                                  : SCContentFilter(display: d, including: apps, exceptingWindows: [])
+            let a = SCStream(filter: af, configuration: acfg, delegate: self)
+            try a.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
+            try await a.startCapture()
+            audioStream = a
+        }
         try await s.startCapture()
         stream = s
         started = Date()
-        print("recording \(what), \(w)×\(h) @ \(fps) fps, \(kbps) kbps, audio: system\(useMic ? " + mic" : "")")
+        print("recording \(what), \(w)×\(h) @ \(fps) fps, \(kbps) kbps, audio: \(soundName == "all" ? "all apps" : soundName)\(useMic ? " + mic" : "")")
         print("→ \(outURL.path)   (Ctrl-C to stop)")
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -294,6 +381,7 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput {
         timer?.invalidate()
         Task {
             try? await s.stopCapture()
+            try? await self.audioStream?.stopCapture()
             self.q.async {                          // after the last sample has been handled
                 guard let wr = self.writer, wr.status == .writing else {
                     DispatchQueue.main.async { self.finish(self.writer?.error) }; return

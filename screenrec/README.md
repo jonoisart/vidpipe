@@ -23,6 +23,7 @@ screenrec              # pick: hover highlights a window, click it; or drag an a
                        #   Return = whole screen under the cursor, Esc = cancel
 screenrec -d           # whole main screen, no picker
 screenrec -m           # also record the microphone (its own audio track)
+screenrec -A           # an area records every app's sound (default: only the app under the area)
 screenrec -s 1080      # output short side in pixels (default 540, never upscales)
 screenrec -b 1500      # video bitrate in kbps (default 600)
 screenrec -f 60        # frame rate (default 30)
@@ -30,6 +31,8 @@ screenrec -o x.mp4     # output file (default ~/Movies/screenrec_<date>.mp4)
 ```
 
 Ctrl-C stops it. It also stops by itself if the window being recorded closes.
+
+Sound follows what you pick. A window records only its app's sound, and an area records only the app whose window is under the middle of the area (`-A` records every app instead). The whole screen records everything. macOS keeps sound apart by app, not by window, so another window of the same app playing at the same time is recorded too. A picture-in-picture window belongs to a macOS process (PIPAgent) that makes no sound, so for PiP it records the apps playing sound when you start, with browser helper processes counted as their browser. If nothing is playing yet, it records every app.
 
 | | Default |
 |---|---|
