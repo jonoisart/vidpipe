@@ -1,0 +1,38 @@
+#!/bin/zsh
+# screenrec: record the main screen + a microphone to ~/Movies with ffmpeg.
+#   screenrec                 screen + MacBook Pro Microphone, 30 fps
+#   screenrec -m Samara       pick the mic by (part of) its name
+#   screenrec -f 60 -o x.mp4  frame rate / output file
+#   screenrec -l              list capture devices
+# Stop with Ctrl-C (or q). The file is fragmented MP4, so it stays playable even if killed.
+# System audio (what the Mac plays) needs a loopback device: brew install blackhole-2ch,
+# then use a Multi-Output Device in Audio MIDI Setup and pass -m BlackHole.
+
+mic="MacBook Pro Microphone"; fps=30
+out="$HOME/Movies/screenrec_$(date +%Y-%m-%d_%H.%M.%S).mp4"
+
+devices() { ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 | grep -E 'devices:|\[[0-9]+\]' | sed 's/^\[[^]]*\] //' }
+
+while getopts "m:f:o:lh" opt; do
+  case $opt in
+    m) mic=$OPTARG ;;  f) fps=$OPTARG ;;  o) out=$OPTARG ;;
+    l) devices; exit 0 ;;
+    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+
+# avfoundation indexes shift when cameras/mics come and go, so look them up by name each run
+list=$(devices)
+vid=$(print -r -- "$list" | grep -m1 'Capture screen' | sed -E 's/^\[([0-9]+)\].*/\1/')
+aud=$(print -r -- "$list" | sed -n '/audio devices/,$p' | grep -m1 -i -- "$mic" | sed -E 's/^\[([0-9]+)\].*/\1/')
+[[ -z $vid ]] && { echo "no screen capture device (grant Screen Recording to your terminal in System Settings)"; exit 1; }
+[[ -z $aud ]] && { echo "no mic matching '$mic'. Devices:"; print -r -- "$list"; exit 1; }
+
+echo "recording screen + '$mic' at ${fps} fps -> $out  (Ctrl-C to stop)"
+ffmpeg -hide_banner -loglevel warning -stats \
+  -f avfoundation -capture_cursor 1 -framerate "$fps" -i "${vid}:${aud}" \
+  -r "$fps" -c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -pix_fmt nv12 \
+  -c:a aac -b:a 160k \
+  -movflags +frag_keyframe+empty_moov+default_base_moof \
+  "$out"
+echo "saved $out"

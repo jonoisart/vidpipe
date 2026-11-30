@@ -46,6 +46,14 @@ Edit list schema: see `skill/vidpipe/SKILL.md`.
 - Every source is converted to standard HD color (BT.709). HDR (HLG, PQ) is tone-mapped with fixed settings that were tuned on test patterns, not graded per clip.
 - `scenes` is brightness-based and can miss cuts between similar-looking shots. The skill has Claude check contact sheets instead of relying on it.
 
+## Other tools in this repo
+
+| Tool | Does |
+|---|---|
+| `shrink.py <video>` | 1080p HEVC copy beside the original (CRF 24, short side scaled down to 1080, never up, same frame timing, audio copied) |
+| `shrink.py <folder> --out <dir>` | The same for a whole folder, largest first. Safe to stop and rerun, handles iCloud-only files, never touches originals. `--dry-run` shows totals |
+| [`screenrec/`](screenrec/) | Swift tools: `screenrec` records a window, area or screen with system audio; `screencrop` crops a recording by dragging a box |
+
 ## Where to run it
 
 Run it on the machine where the footage lives. Rendering 4K is CPU-heavy, so prefer a Mac with free RAM and disk over a busy agent server.

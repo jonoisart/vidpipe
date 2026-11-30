@@ -5,3 +5,5 @@ out/
 *.sheet.jpg
 *.scenes.json
 *.transcript.json
+screenrec/screenrec
+screenrec/screencrop
