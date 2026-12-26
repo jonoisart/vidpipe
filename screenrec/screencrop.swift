@@ -3,6 +3,9 @@
 //   screencrop in.mp4               writes in.crop.mp4 beside it
 //   screencrop in.mp4 -o out.mp4
 //   screencrop in.mp4 -b 1500       video bitrate in kbps (default: the source's)
+//   screencrop in.mp4 --box x,y,w,h crop that box (video pixels) without opening the window
+//   screencrop in.mp4 -s 360        (or --size 360) also scale the cropped video down to this short side (never up);
+//                                   the default bitrate then shrinks with the pixel count
 //
 // In the window: drag to draw the box, drag inside it to move it, ←/→ steps through the
 // video (10% per press) to pick a frame that shows what you want, Return crops, Esc cancels.
@@ -15,18 +18,26 @@ func fail(_ msg: String) -> Never { FileHandle.standardError.write((msg + "\n").
 
 // MARK: - Options
 
-var inPath: String?, outPath: String?, kbpsArg: Int?
+var inPath: String?, outPath: String?, kbpsArg: Int?, shortArg: Int?, boxArg: CGRect?
 var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
     let a = args.removeFirst()
     switch a {
     case "-o": outPath = args.isEmpty ? nil : args.removeFirst()
     case "-b": kbpsArg = Int(args.isEmpty ? "" : args.removeFirst())
-    case "-h", "--help": print("screencrop <video> [-o out.mp4] [-b kbps]"); exit(0)
-    default: inPath = a
+    case "--box":   // x,y,w,h in video pixels: crop without opening the window
+        let v = (args.isEmpty ? "" : args.removeFirst()).split(separator: ",").compactMap { Double($0) }
+        guard v.count == 4, v[2] >= 2, v[3] >= 2 else { fail("--box needs x,y,w,h") }
+        boxArg = CGRect(x: v[0], y: v[1], width: Double(Int(v[2]) & ~1), height: Double(Int(v[3]) & ~1))
+    case "-s", "--size": shortArg = Int(args.isEmpty ? "" : args.removeFirst())
+    case "-h", "--help": print("screencrop <video> [-o out.mp4] [-b kbps] [-s short-side]"); exit(0)
+    default:
+        if a.hasPrefix("-") { fail("unknown option \(a). options: -o -b -s (or --size) --box -h") }
+        inPath = a
     }
 }
-guard let inPath else { fail("usage: screencrop <video> [-o out.mp4] [-b kbps]") }
+guard let inPath else { fail("usage: screencrop <video> [-o out.mp4] [-b kbps] [-s short-side]") }
+if let s = shortArg, s < 100 { fail("-s is the short side in pixels, e.g. 360") }
 let inURL = URL(fileURLWithPath: (inPath as NSString).expandingTildeInPath)
 guard FileManager.default.fileExists(atPath: inURL.path) else { fail("no such file: \(inURL.path)") }
 let outURL = outPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
@@ -148,14 +159,23 @@ func ffmpegPath() -> String {
 }
 
 func crop(_ r: CGRect) {
-    let kbps = kbpsArg ?? max(300, srcKbps)
+    // optional downscale after the crop: even sizes, never bigger than the crop
+    var outW = Int(r.width), outH = Int(r.height), scale = ""
+    if let s = shortArg, min(outW, outH) > s {
+        let k = Double(s) / Double(min(outW, outH))
+        outW = max(2, Int((Double(outW) * k / 2).rounded()) * 2)
+        outH = max(2, Int((Double(outH) * k / 2).rounded()) * 2)
+        scale = ",scale=\(outW):\(outH):flags=lanczos"
+    }
+    let pixelRatio = Double(outW * outH) / Double(Int(videoSize.width) * Int(videoSize.height))
+    let kbps = kbpsArg ?? (scale.isEmpty ? max(300, srcKbps) : max(150, Int(Double(srcKbps) * pixelRatio)))
     let part = outURL.deletingPathExtension().appendingPathExtension("part.mp4")
-    print("cropping to \(Int(r.width))×\(Int(r.height)) at \(Int(r.minX)),\(Int(r.minY)), \(kbps) kbps → \(outURL.path)")
+    print("cropping \(Int(r.width))×\(Int(r.height)) at \(Int(r.minX)),\(Int(r.minY))" + (scale.isEmpty ? "" : ", scaled to \(outW)×\(outH)") + ", \(kbps) kbps → \(outURL.path)")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: ffmpegPath())
     p.arguments = ["-hide_banner", "-loglevel", "error", "-stats", "-nostdin", "-y", "-i", inURL.path,
                    "-map", "0:v:0", "-map", "0:a?",
-                   "-vf", "crop=\(Int(r.width)):\(Int(r.height)):\(Int(r.minX)):\(Int(r.minY))",
+                   "-vf", "crop=\(Int(r.width)):\(Int(r.height)):\(Int(r.minX)):\(Int(r.minY))" + scale,
                    "-fps_mode", "passthrough",
                    "-c:v", "hevc_videotoolbox", "-b:v", "\(kbps)k", "-tag:v", "hvc1",
                    "-c:a", "copy", "-movflags", "+faststart", part.path]
@@ -169,6 +189,11 @@ func crop(_ r: CGRect) {
 }
 
 // MARK: - Main
+
+if let b = boxArg {
+    guard b.maxX <= videoSize.width, b.maxY <= videoSize.height else { fail("--box is outside the \(Int(videoSize.width))×\(Int(videoSize.height)) video") }
+    crop(b); exit(0)
+}
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)

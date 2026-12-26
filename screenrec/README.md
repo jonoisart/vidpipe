@@ -43,7 +43,7 @@ Sound follows what you pick. A window records only its app's sound, and an area 
 
 It uses ScreenCaptureKit to capture frames, system audio and the mic, and AVAssetWriter to encode them at the size and bitrate you choose. A recorded window is captured even when other windows cover it. Frames only arrive when the screen changes, so files are variable frame rate.
 
-To shrink a recording afterwards, use `shrink.py` in the repo root: `shrink.py rec.mp4 --size 360` or `--percent 20`.
+To shrink a recording without cropping, use `shrink.py` in the repo root: `shrink.py rec.mp4 --size 360` or `--percent 20`.
 
 ## screencrop
 
@@ -51,9 +51,11 @@ To shrink a recording afterwards, use `shrink.py` in the repo root: `shrink.py r
 screencrop in.mp4              # writes in.crop.mp4 beside it
 screencrop in.mp4 -o out.mp4
 screencrop in.mp4 -b 1500      # video bitrate in kbps (default: the source's)
+screencrop in.mp4 -s 360       # (or --size 360) also scale the crop down to a 360 short side (never up)
+screencrop in.mp4 --box 100,50,800,400   # crop that box (video pixels), no window
 ```
 
-A window shows a frame from the middle of the video. Drag to draw the box, or drag inside it to move it. ←/→ steps through the video in 10% jumps, Return crops and Esc cancels. Audio is copied unchanged, and the video is re-encoded to HEVC on the hardware encoder. The original is never modified.
+A window shows a frame from the middle of the video. Drag to draw the box, or drag inside it to move it. ←/→ steps through the video in 10% jumps, Return crops and Esc cancels. With `-s` the default bitrate shrinks with the pixel count (never below 150 kbps); `-b` overrides it. Audio is copied unchanged, so at very small sizes it can be most of the file. The video is re-encoded to HEVC on the hardware encoder. The original is never modified.
 
 ## screenrec-ffmpeg
 
