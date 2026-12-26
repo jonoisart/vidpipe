@@ -56,6 +56,12 @@ ASPECTS = {
 # it whenever it is installed.
 for _keg in ("/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"):
     if Path(_keg, "ffmpeg").exists():
+        # A brew upgrade of a library (x265, say) can leave ffmpeg-full unable to start.
+        _t = subprocess.run([str(Path(_keg, "ffmpeg")), "-version"], capture_output=True, text=True)
+        if _t.returncode != 0:
+            sys.exit("ffmpeg-full is installed but broken (a library it needs changed):\n  "
+                     + (_t.stderr.strip().splitlines() or ["no error text"])[0][:200]
+                     + "\nfix: brew upgrade ffmpeg-full")
         os.environ["PATH"] = _keg + os.pathsep + os.environ.get("PATH", "")
         break
 

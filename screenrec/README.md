@@ -37,11 +37,13 @@ Sound follows what you pick. A window records only its app's sound, and an area 
 | | Default |
 |---|---|
 | Size | Short side 540 px, same shape as the source (960×540 for a 16:9 screen) |
-| Video | HEVC (`hvc1`), 600 kbps cap |
+| Video | HEVC (`hvc1`), 600 kbps cap (about 10% of what QuickTime's screen recorder writes) |
 | Audio | System sound: AAC stereo 96 kbps. Mic with `-m`: a second track, AAC mono 64 kbps |
 | File | MP4, written in 10-second fragments |
 
 It uses ScreenCaptureKit to capture frames, system audio and the mic, and AVAssetWriter to encode them at the size and bitrate you choose. A recorded window is captured even when other windows cover it. Frames only arrive when the screen changes, so files are variable frame rate.
+
+To shrink a recording afterwards, use `shrink.py` in the repo root: `shrink.py rec.mp4 --size 360` or `--percent 20`.
 
 ## screencrop
 
