@@ -50,9 +50,10 @@ Edit list schema: see `skill/vidpipe/SKILL.md`.
 
 | Tool | Does |
 |---|---|
-| `shrink.py <video>` | 1080p HEVC copy beside the original (CRF 24, short side scaled down to 1080, never up, same frame timing, audio copied) |
-| `shrink.py <video> --size 540` | The same at a smaller short side (name.540p.mp4) |
-| `shrink.py <video> --percent 20` | Two-pass encode aimed at 20% of the original's size, audio mono 32 kbps (name.20pct.mp4). Combine with `--size`. Lands near the target, usually under for still screen content |
+| `shrink.py <video>` | HEVC copy beside the original: short side 540 (never up), two-pass aimed at 10% of the size, audio mono 32 kbps (name.540p.10pct.mp4) |
+| `shrink.py <video> --size 1080` | The same at another short side (name.1080p.10pct.mp4) |
+| `shrink.py <video> --percent 20` | Another size target (name.540p.20pct.mp4). Lands near the target, usually under for still screen content |
+| `shrink.py <video> --crf 24` | Quality mode with no size target, audio copied (name.540p.mp4) |
 | `shrink.py <video> --bitrate 150` | Two-pass encode at about 150 kbps video, audio mono 32 kbps (name.150k.mp4) |
 | `shrink.py a.mp4 b.mp4 c.mp4 --join out.mp4` | Join videos in the order listed. Copies without re-encoding when they match; add `--size`, `--percent` or `--bitrate` to shrink. Mixed formats are fitted to the first clip's frame |
 | `shrink.py <folder> --out <dir>` | The same for a whole folder, largest first. Safe to stop and rerun, handles iCloud-only files, never touches originals. `--dry-run` shows totals |

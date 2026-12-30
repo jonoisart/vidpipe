@@ -43,7 +43,7 @@ Sound follows what you pick. A window records only its app's sound, and an area 
 
 It uses ScreenCaptureKit to capture frames, system audio and the mic, and AVAssetWriter to encode them at the size and bitrate you choose. A recorded window is captured even when other windows cover it. Frames only arrive when the screen changes, so files are variable frame rate.
 
-To shrink a recording without cropping, use `shrink.py` in the repo root: `shrink.py rec.mp4 --size 360` or `--percent 20`.
+To shrink a recording without cropping, use `shrink.py` in the repo root: `shrink.py rec.mp4` (540p, about 10%), or add `--size 360` or `--percent 20`.
 
 ## screencrop
 

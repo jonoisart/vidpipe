@@ -1,31 +1,30 @@
 #!/usr/bin/env python3
 """shrink.py: re-encode video to smaller HEVC. One file, or a folder largest first.
 
-  shrink.py <video>                 1080p copy beside the original (name.1080p.mp4)
-  shrink.py <video> --size 540      short side 540 (name.540p.mp4)
-  shrink.py <video> --percent 20    about 20% of the original's size (name.20pct.mp4)
-  shrink.py <video> --size 540 --percent 10
+  shrink.py <video>                 540p at about 10% of the size (name.540p.10pct.mp4)
+  shrink.py <video> --size 1080     short side 1080 (name.1080p.10pct.mp4)
+  shrink.py <video> --percent 20    about 20% of the original's size (name.540p.20pct.mp4)
+  shrink.py <video> --crf 24        quality mode, no size target (name.540p.mp4)
   shrink.py <video> --bitrate 150   video at about 150 kbps (name.150k.mp4)
   shrink.py a.mp4 b.mp4 c.mp4 --join out.mp4 [--size N | --percent P | --bitrate K]
   shrink.py <folder> --out <dir> [--after keep|evict] [--limit N] [--dry-run]
 
 - Originals are only read. Nothing is changed, moved or deleted.
 - Same speed and frame rate as the source. Short side is scaled down to --size
-  (default 1080), never up. Audio is copied when the mp4 container allows it.
-- --percent P targets P% of each file's size with a two-pass encode (about twice
-  as slow). Audio becomes mono AAC 32 kbps there, so speech stays and size is
-  predictable. Without --size it doesn't resize. Aim, don't promise: still screen content
+  (default 540), never up. Audio is copied when the mp4 container allows it.
+- --percent P (default 10) targets P% of each file's size with a two-pass encode. Audio becomes mono AAC 32 kbps there, so speech stays and size is
+  predictable. Aim, don't promise: still screen content
   usually lands under the target (a 20% target gave 17% on a screen recording) and tiny sources
   over it, because video never goes below 30 kbps. Very low targets look soft.
 - --join OUT joins the listed videos in the order you give. Alone, it copies without re-encoding
-  when the files match (same codec, size, frame rate, audio); add --size, --percent or --bitrate to
+  when the files match (the 540 and 10% defaults don't apply to joins); add --size, --percent or --bitrate to
   re-encode smaller. Mixed files are fitted to the first one's frame (bars if the shape differs) at
   a constant frame rate, with silence for clips that have no audio. --percent counts the inputs' total size.
   Never overwrites: OUT must not exist.
 - If the destination volume is too full to be sure the result fits, the encode
   runs on the local disk first and is moved over only if there is room.
 - Files that live in iCloud only are downloaded one at a time. With
-  --after evict, each local download is released again once its 1080p copy
+  --after evict, each local download is released again once its smaller copy
   has been checked (macOS can refuse; the script then says so).
 - Safe to stop (Ctrl-C, or create a file named STOP in <out>) and run again:
   finished files are skipped.
@@ -277,10 +276,10 @@ def main():
     ap.add_argument("--after", choices=("keep", "evict"), default="keep",
                     help="evict: release the local download of an iCloud original once its copy is checked")
     ap.add_argument("--limit", type=int, help="only the N largest videos")
-    ap.add_argument("--size", type=int, help="short side in pixels (default 1080; with --percent, no resize unless given)")
-    ap.add_argument("--percent", "--p", "-p", type=float, help="target this %% of each file's size (two-pass, mono 32 kbps audio)")
+    ap.add_argument("--size", type=int, help="short side in pixels, never up (default 540; no resize with --join unless given)")
+    ap.add_argument("--percent", "--p", "-p", type=float, help="target this %% of each file's size, two-pass, mono 32 kbps audio (default 10; off with --join)")
     ap.add_argument("--bitrate", type=int, metavar="KBPS", help="target this video bitrate in kbps (two-pass, mono 32 kbps audio)")
-    ap.add_argument("--crf", type=int, default=24, help="quality when --percent isn't used")
+    ap.add_argument("--crf", type=int, help="quality mode instead of a size target (joins use 24)")
     ap.add_argument("--preset", default="medium")
     ap.add_argument("--dry-run", action="store_true", help="list totals; download and encode nothing")
     a = ap.parse_args()
@@ -292,12 +291,18 @@ def main():
         sys.exit("--bitrate is the video bitrate in kbps, at least 30")
     if a.percent and a.bitrate:
         sys.exit("use --percent or --bitrate, not both")
+    if a.crf is not None and (a.percent or a.bitrate):
+        sys.exit("--crf is quality mode; drop --percent or --bitrate")
+    if not a.join and a.crf is None and not a.bitrate:
+        a.percent = a.percent or 10        # default target for single files and folders
+    if a.crf is None:
+        a.crf = 24
     two_pass = bool(a.percent or a.bitrate)
     if a.join:
         return do_join(a, two_pass)
     if len(a.source) > 1:
         sys.exit("several videos need --join OUT; for many files, give a folder and --out")
-    short = a.size or (None if two_pass else 1080)
+    short = a.size or 540
     tag_ = ".".join(([f"{short}p"] if short else []) + ([f"{a.percent:g}pct"] if a.percent else [])
                     + ([f"{a.bitrate}k"] if a.bitrate else []))
     done_re = re.compile(r"\.(\d+p|\d+pct|\d+k)(\.\d+(p|pct|k))*\.")   # our own outputs: never shrink them again
