@@ -5,6 +5,8 @@
   shrink.py <video> --size 540      short side 540 (name.540p.mp4)
   shrink.py <video> --percent 20    about 20% of the original's size (name.20pct.mp4)
   shrink.py <video> --size 540 --percent 10
+  shrink.py <video> --bitrate 150   video at about 150 kbps (name.150k.mp4)
+  shrink.py a.mp4 b.mp4 c.mp4 --join out.mp4 [--size N | --percent P | --bitrate K]
   shrink.py <folder> --out <dir> [--after keep|evict] [--limit N] [--dry-run]
 
 - Originals are only read. Nothing is changed, moved or deleted.
@@ -15,6 +17,11 @@
   predictable. Without --size it doesn't resize. Aim, don't promise: still screen content
   usually lands under the target (a 20% target gave 17% on a screen recording) and tiny sources
   over it, because video never goes below 30 kbps. Very low targets look soft.
+- --join OUT joins the listed videos in the order you give. Alone, it copies without re-encoding
+  when the files match (same codec, size, frame rate, audio); add --size, --percent or --bitrate to
+  re-encode smaller. Mixed files are fitted to the first one's frame (bars if the shape differs) at
+  a constant frame rate, with silence for clips that have no audio. --percent counts the inputs' total size.
+  Never overwrites: OUT must not exist.
 - If the destination volume is too full to be sure the result fits, the encode
   runs on the local disk first and is moved over only if there is room.
 - Files that live in iCloud only are downloaded one at a time. With
@@ -73,7 +80,7 @@ def evict(p):
 
 def probe(p):
     d = json.loads(run(["ffprobe", "-v", "error", "-show_entries",
-                        "stream=codec_type,codec_name,width,height,pix_fmt,color_transfer,"
+                        "stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,sample_rate,channels,color_transfer,"
                         "color_primaries,color_space,bit_rate:stream_side_data=rotation:"
                         "format=duration,bit_rate", "-of", "json", str(p)]).stdout or "{}")
     v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), None)
@@ -86,35 +93,89 @@ def probe(p):
     if abs(rot) in (90, 270):          # ffmpeg applies rotation before filters
         w, h = h, w
     fmt = d.get("format", {})
-    return {"w": w, "h": h, "pix_fmt": v.get("pix_fmt", ""), "trc": v.get("color_transfer"),
+    a0 = next((s for s in d["streams"] if s.get("codec_type") == "audio"), {})
+    try:
+        n, dn = v.get("avg_frame_rate", "0/1").split("/"); fps = float(n) / float(dn)
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    return {"vcodec": v.get("codec_name"), "fps": fps, "arate": a0.get("sample_rate"), "ach": a0.get("channels"),
+            "w": w, "h": h, "pix_fmt": v.get("pix_fmt", ""), "trc": v.get("color_transfer"),
             "prim": v.get("color_primaries"), "matrix": v.get("color_space"),
             "dur": float(fmt.get("duration") or 0),
             "mbps": float(v.get("bit_rate") or fmt.get("bit_rate") or 0) / 1e6,
             "audio": [s["codec_name"] for s in d["streams"] if s.get("codec_type") == "audio"]}
 
-def encode_cmds(src, dest, info, crf, preset, progress, size, percent, src_bytes, stats):
-    """One ffmpeg command (CRF), or two (percent target: pass 1 to nowhere, pass 2 to dest)."""
-    vf = []
-    if size and min(info["w"], info["h"]) > size:
-        vf = ["-vf", (f"scale=-2:{size}" if info["w"] >= info["h"] else f"scale={size}:-2") + ":flags=lanczos"]
+def join_input(srcs, infos, work, force_filter=False):
+    """Input for joining srcs in the order given.
+    Same codec, size and audio layout everywhere (frame rate may differ): ffmpeg's concat demuxer (exact, can copy).
+    Otherwise a concat filter graph: every clip fitted into the first clip's frame (bars if the shape
+    differs), constant frame rate of the first clip, audio resampled to 48 kHz stereo, silence where a
+    clip has none. Returns {"args", "fc", "fc_v", "copy_ok"}."""
+    key = lambda i: (i["vcodec"], i["w"], i["h"], i["pix_fmt"], tuple(i["audio"]), i["arate"], i["ach"])   # not fps: screen recordings vary
+    if not force_filter and all(key(i) == key(infos[0]) for i in infos):
+        lst = work / "shrink_join_list.txt"
+        lst.write_text("".join("file '" + str(x).replace("'", "'\\''") + "'\n" for x in srcs))
+        return {"args": ["-f", "concat", "-safe", "0", "-i", str(lst)], "fc": None, "fc_v": None,
+                "copy_ok": True, "list": lst}
+    f = infos[0]
+    W, H, fps = f["w"] // 2 * 2, f["h"] // 2 * 2, min(60, max(1, round(f["fps"] or 30, 3)))
+    args, vparts, aparts, k = [], [], [], len(srcs)
+    for i, x in enumerate(srcs):
+        args += ["-i", str(x)]
+    any_audio = any(i["audio"] for i in infos)
+    for i, inf in enumerate(infos):
+        vparts.append(f"[{i}:v:0]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                      f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[v{i}]")
+        if any_audio:
+            if inf["audio"]:
+                aparts.append(f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo[a{i}]")
+            else:
+                args += ["-f", "lavfi", "-t", f"{inf['dur']:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+                aparts.append(f"[{k}:a:0]aformat=channel_layouts=stereo[a{i}]"); k += 1
+    n = len(srcs)
+    pairs_v = "".join(f"[v{i}]" for i in range(n))
+    pairs_av = "".join(f"[v{i}]" + (f"[a{i}]" if any_audio else "") for i in range(n))
+    fc = ";".join(vparts + aparts) + f";{pairs_av}concat=n={n}:v=1:a={1 if any_audio else 0}[vj]" + ("[aj]" if any_audio else "")
+    fc_v = ";".join(vparts) + f";{pairs_v}concat=n={n}:v=1:a=0[vj]"
+    return {"args": args, "fc": fc, "fc_v": fc_v, "copy_ok": False, "any_audio": any_audio}
+
+
+def encode_cmds(job, dest, info, crf, preset, progress, short, vkbps, stats, copy=False):
+    """ffmpeg commands for one output: copy, CRF, or two-pass at vkbps (video kbps).
+    job = {"args": input args, "fc": filter graph ending [vj][aj] or None, "fc_v": same without audio}."""
+    inp, fc = job["args"], job.get("fc")
+    head = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", str(progress)]
+    if copy:
+        return [[*head, "-n", *inp, "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                 "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", str(dest)]]
+    sc = ""
+    if short and min(info["w"], info["h"]) > short:
+        sc = f"scale=-2:{short}:flags=lanczos" if info["w"] >= info["h"] else f"scale={short}:-2:flags=lanczos"
+    def video_args(graph):      # input-side video wiring: filter graph or a plain -vf
+        if graph:
+            return ["-filter_complex", graph + (f";[vj]{sc}[v]" if sc else ""), "-map", "[v]" if sc else "[vj]"]
+        return ["-map", "0:v:0", *(["-vf", sc] if sc else [])]
     ten_bit = "10" in info["pix_fmt"]
     color = []
     for flag, key in (("-color_primaries", "prim"), ("-color_trc", "trc"), ("-colorspace", "matrix")):
         if info[key] and info[key] != "unknown":
             color += [flag, info[key]]     # keeps HDR (HLG/PQ) sources HDR
-    audio = ["-c:a", "copy"] if set(info["audio"]) <= MP4_AUDIO_OK else ["-c:a", "aac", "-b:a", "160k"]
-    head = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", str(progress)]
-    common = ["-i", str(src), "-map", "0:v:0", *vf, "-c:v", "libx265", "-preset", preset,
-              "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p", *color, "-tag:v", "hvc1"]
-    if not percent:
-        return [[*head, "-n", *common[:4], "-map", "0:a?", *common[4:], "-crf", str(crf),
-                 "-x265-params", "log-level=error", *audio, "-map_metadata", "0",
+    vcodec = ["-c:v", "libx265", "-preset", preset, "-pix_fmt", "yuv420p10le" if ten_bit else "yuv420p",
+              *color, "-tag:v", "hvc1"]
+    has_audio = bool(info["audio"]) if not fc else bool(job.get("any_audio"))
+    amap = ["-map", "[aj]"] if fc else ["-map", "0:a?"]
+    if not vkbps:
+        audio = (["-c:a", "copy"] if (not fc and set(info["audio"]) <= MP4_AUDIO_OK)
+                 else ["-c:a", "aac", "-b:a", "160k"])
+        return [[*head, "-n", *inp, *video_args(fc), *(amap if (has_audio or not fc) else []), *vcodec,
+                 "-crf", str(crf), "-x265-params", "log-level=error", *audio, "-map_metadata", "0",
                  "-movflags", "+faststart", "-f", "mp4", str(dest)]]
-    kbps = max(30, src_bytes * 8 / 1000 / info["dur"] * percent / 100 - AUDIO_KBPS)
-    xp = lambda n: f"log-level=error:bitrate={kbps:.0f}:keyint=300:pass={n}:stats={stats}"
-    return [[*head, "-y", *common, "-an", "-x265-params", xp(1), "-f", "null", "/dev/null"],
-            [*head, "-n", *common[:4], "-map", "0:a?", *common[4:], "-x265-params", xp(2),
-             *(["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "1"] if info["audio"] else ["-an"]),
+    xp = lambda n: f"log-level=error:bitrate={vkbps:.0f}:keyint=300:pass={n}:stats={stats}"
+    return [[*head, "-y", *inp, *video_args(job.get("fc_v") if fc else None), *vcodec, "-an",
+             "-x265-params", xp(1), "-f", "null", "/dev/null"],
+            [*head, "-n", *inp, *video_args(fc), *(amap if (has_audio or not fc) else []), *vcodec,
+             "-x265-params", xp(2),
+             *(["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "1"] if has_audio else ["-an"]),
              "-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", str(dest)]]
 
 def check(out, info):
@@ -130,16 +191,95 @@ def check(out, info):
     return None
 
 
+def do_join(a, two_pass):
+    """Join a.source (in the order given) into a.join. Copies when possible and no resize/bitrate was asked."""
+    srcs = [x.expanduser().resolve() for x in a.source]
+    if len(srcs) < 2:
+        sys.exit("--join needs two or more videos")
+    bad = [i + 1 for i, x in enumerate(srcs) if not x.is_file()]
+    if bad:
+        sys.exit(f"not found: input number {', '.join(map(str, bad))}")
+    out = a.join.expanduser().resolve()
+    if out.exists():
+        sys.exit("--join target already exists; pick another name (originals and old results are never overwritten)")
+    if out in srcs:
+        sys.exit("--join target is one of the inputs")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for x in srcs:
+        if is_dataless(x):
+            print("downloading from iCloud...", flush=True)
+            with x.open("rb") as f:
+                f.read(1)
+    infos = [probe(x) for x in srcs]
+    if not all(infos) or not all(i["dur"] for i in infos):
+        sys.exit(f"unreadable input: number {[n + 1 for n, i in enumerate(infos) if not i or not i['dur']][0]}")
+    total_dur = sum(i["dur"] for i in infos)
+    total_bytes = sum(x.stat().st_size for x in srcs)
+    work = out.parent
+    part, prog = work / (out.name + ".partial"), work / (out.name + ".progress")
+    stats = work / (out.name + ".x265stats")
+    job = join_input(srcs, infos, work)
+    info = {**infos[0], "dur": total_dur, "audio": sorted({c for i in infos for c in i["audio"]})}
+    short = a.size                      # no default resize when joining
+    copy = job["copy_ok"] and not short and not two_pass
+    vkbps = a.bitrate or (max(30, total_bytes * 8 / 1000 / total_dur * a.percent / 100 - AUDIO_KBPS)
+                          if a.percent else None)
+    how = ("copying (no re-encode)" if copy else
+           f"re-encoding at {vkbps:.0f} kbps video" if vkbps else f"re-encoding at CRF {a.crf}")
+    print(f"joining {len(srcs)} videos, {total_dur / 60:.1f} min, {total_bytes / 1e6:.1f} MB: {how}"
+          + ("" if job["copy_ok"] else "; formats differ, so clips are fitted to the first one's frame"), flush=True)
+    try:
+        part.unlink(missing_ok=True)
+        t0 = time.time()
+        # plan: copy (if allowed) -> re-encode through the demuxer -> re-encode through the filter graph
+        plans = ([("copy", job, True)] if copy else []) + ([("demuxer re-encode", job, False)] if job["copy_ok"] else []) \
+                + [("filter re-encode", None, False)]
+        if not job["copy_ok"]:
+            plans = [("filter re-encode", job, False)] if not copy else plans
+        err = None
+        for n, (name, jb, cp) in enumerate(plans):
+            if jb is None:
+                jb = join_input(srcs, infos, work, force_filter=True)
+            err = None
+            for cmd in encode_cmds(jb, part, info, a.crf, a.preset, prog, short, vkbps, stats, copy=cp):
+                r = run(["caffeinate", "-i", *cmd])
+                if r.returncode:
+                    err = r.stderr.strip()[-300:] or "ffmpeg failed"; break
+            err = err or check(part, info)
+            if not err:
+                break
+            part.unlink(missing_ok=True)
+            if n + 1 < len(plans):
+                print(f"{name} didn't check out ({err}); trying {plans[n + 1][0]}...", flush=True)
+        if err:
+            part.unlink(missing_ok=True)
+            sys.exit(f"FAILED ({err})")
+        shutil.move(str(part), str(out))
+        new = out.stat().st_size
+        print(f"{total_bytes / 1e6:.1f} MB -> {new / 1e6:.1f} MB ({100 * new / total_bytes:.1f}% of the inputs), "
+              f"{total_dur / 60:.1f} min, took {(time.time() - t0) / 60:.1f} min. wrote {out}")
+    except KeyboardInterrupt:
+        part.unlink(missing_ok=True); print("\ninterrupted. nothing written.")
+    finally:
+        prog.unlink(missing_ok=True)
+        for f in work.glob(out.name + ".x265stats*"):
+            f.unlink(missing_ok=True)
+        if job.get("list"):
+            job["list"].unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", type=Path, help="one video, or a folder of videos")
+    ap.add_argument("source", type=Path, nargs="+", help="one video, or a folder of videos; several videos with --join")
+    ap.add_argument("--join", type=Path, metavar="OUT", help="join the listed videos, in the order given, into OUT")
     ap.add_argument("--out", type=Path, help="where the smaller files go. Needed for a folder (must be outside it); "
                                              "for one video the default is the video's own folder")
     ap.add_argument("--after", choices=("keep", "evict"), default="keep",
                     help="evict: release the local download of an iCloud original once its copy is checked")
     ap.add_argument("--limit", type=int, help="only the N largest videos")
     ap.add_argument("--size", type=int, help="short side in pixels (default 1080; with --percent, no resize unless given)")
-    ap.add_argument("--percent", type=float, help="target this %% of each file's size (two-pass, mono 32 kbps audio)")
+    ap.add_argument("--percent", "--p", "-p", type=float, help="target this %% of each file's size (two-pass, mono 32 kbps audio)")
+    ap.add_argument("--bitrate", type=int, metavar="KBPS", help="target this video bitrate in kbps (two-pass, mono 32 kbps audio)")
     ap.add_argument("--crf", type=int, default=24, help="quality when --percent isn't used")
     ap.add_argument("--preset", default="medium")
     ap.add_argument("--dry-run", action="store_true", help="list totals; download and encode nothing")
@@ -148,11 +288,21 @@ def main():
         sys.exit("--size is the short side in pixels, e.g. 540")
     if a.percent is not None and not 1 <= a.percent <= 95:
         sys.exit("--percent must be between 1 and 95")
-    short = a.size or (None if a.percent else 1080)
-    tag_ = ".".join(([f"{short}p"] if short else []) + ([f"{a.percent:g}pct"] if a.percent else []))
-    done_re = re.compile(r"\.(\d+p|\d+pct)(\.\d+pct)?\.")   # our own outputs: never shrink them again
+    if a.bitrate is not None and a.bitrate < 30:
+        sys.exit("--bitrate is the video bitrate in kbps, at least 30")
+    if a.percent and a.bitrate:
+        sys.exit("use --percent or --bitrate, not both")
+    two_pass = bool(a.percent or a.bitrate)
+    if a.join:
+        return do_join(a, two_pass)
+    if len(a.source) > 1:
+        sys.exit("several videos need --join OUT; for many files, give a folder and --out")
+    short = a.size or (None if two_pass else 1080)
+    tag_ = ".".join(([f"{short}p"] if short else []) + ([f"{a.percent:g}pct"] if a.percent else [])
+                    + ([f"{a.bitrate}k"] if a.bitrate else []))
+    done_re = re.compile(r"\.(\d+p|\d+pct|\d+k)(\.\d+(p|pct|k))*\.")   # our own outputs: never shrink them again
 
-    target = a.source.resolve()
+    target = a.source[0].resolve()
     single = target.is_file()
     if single:
         src_root, vids = target.parent, [target]
@@ -218,7 +368,7 @@ def main():
             info = probe(src)
             if not info or not info["dur"]:
                 print(f"{tag} unreadable, skipped"); log({"src": str(src), "status": "unreadable"}); continue
-            if not a.percent and min(info["w"], info["h"]) <= short and 0 < info["mbps"] <= SMALL_MBPS:
+            if not two_pass and min(info["w"], info["h"]) <= short and 0 < info["mbps"] <= SMALL_MBPS:
                 print(f"{tag} {size / 1e9:.2f} GB: already small ({info['mbps']:.1f} Mbps), left alone")
                 log({"src": str(src), "status": "already small"}); continue
             part.unlink(missing_ok=True)
@@ -226,7 +376,10 @@ def main():
                   + (" on the local disk (destination is nearly full)" if tight else "") + "...", flush=True)
             t1 = time.time()
             stats = work / (dest.name + ".x265stats")
-            for cmd in encode_cmds(src, part, info, a.crf, a.preset, prog, short, a.percent, size, stats):
+            vkbps = a.bitrate or (max(30, size * 8 / 1000 / info["dur"] * a.percent / 100 - AUDIO_KBPS)
+                                  if a.percent else None)
+            job = {"args": ["-i", str(src)], "fc": None}
+            for cmd in encode_cmds(job, part, info, a.crf, a.preset, prog, short, vkbps, stats):
                 r = run(["caffeinate", "-i", *cmd])
                 if r.returncode:
                     break
